@@ -1,0 +1,484 @@
+/**
+ * ============================================================
+ *  PROJECT : Electrical Cabinet Monitor (PlatformIO / C++)
+ *  Board   : ESP32 DevKit V1 (30 pins / CP210x on COM4)
+ * ============================================================
+ *  SƠ ĐỒ PHÂN BỐ CHÂN:
+ *    [1] Màn hình ST7735S (VSPI):
+ *        - CS   : GPIO 5
+ *        - DC   : GPIO 16
+ *        - RST  : GPIO 17
+ *        - SCK  : GPIO 18
+ *        - MOSI : GPIO 23
+ *    [2] DHT22 (Nhiệt & Độ ẩm):
+ *        - DATA : GPIO 4
+ *    [3] DS18B20 (Nhiệt độ 1-Wire):
+ *        - DQ   : GPIO 15 (Trở kéo 4.7kΩ lên 3.3V)
+ *    [4] MQ-2 (Khí Gas / Khói):
+ *        - AO   : GPIO 34 (Qua cầu phân áp R1=1k, R2=2k xuống GND)
+ *        - DO   : GPIO 13
+ *    [5] 4 Nút nhấn (INPUT_PULLUP, nhấn nối GND):
+ *        - BTN1 : GPIO 25
+ *        - BTN2 : GPIO 26
+ *        - BTN3 : GPIO 27
+ *        - BTN4 : GPIO 14
+ *    [6] 2 Còi Buzzer:
+ *        - COI1 : GPIO 12
+ *        - COI2 : GPIO 32
+ * ============================================================
+ */
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <DHT.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// ============================================================
+// ĐỊNH NGHĨA CHÂN KẾT NỐI
+// ============================================================
+#define TFT_CS    5
+#define TFT_DC    16
+#define TFT_RST   17
+
+#define DHT_PIN   4
+#define DHT_TYPE  DHT22
+
+#define DS_PIN    15
+
+#define MQ2_AO    34
+#define MQ2_DO    13
+
+#define BTN1_PIN  25
+#define BTN2_PIN  26
+#define BTN3_PIN  27
+#define BTN4_PIN  14
+
+#define COI1_PIN  12
+#define COI2_PIN  32
+
+// ============================================================
+// KHỞI TẠO ĐỐI TƯỢNG NGOẠI VI
+// ============================================================
+Adafruit_ST7735   tft      = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
+DHT               dht(DHT_PIN, DHT_TYPE);
+OneWire           oneWire(DS_PIN);
+DallasTemperature dsSensor(&oneWire);
+
+// ============================================================
+// BIẾN TOÀN CỤC & HẰNG SỐ
+// ============================================================
+constexpr uint32_t SENSOR_INTERVAL = 2000; // ms
+uint32_t lastSensorRead = 0;
+
+bool btnToggleState[4] = {false, false, false, false};
+
+// ============================================================
+// KHAI BÁO NGUYÊN MẪU HÀM (FORWARD DECLARATIONS)
+// ============================================================
+void beepBuzzer(uint8_t pin, int times, int durationMs);
+bool readButtonDebounced(uint8_t pin);
+void drawDashboardLayout();
+void updateSensorReadings(float dhtT, float dhtH, float dsT, int mq2Adc, bool mq2Alert);
+void updateControlStatus(bool b1, bool b2, bool b3, bool b4, bool c1, bool c2);
+void logToSerial(float dhtT, float dhtH, float dsT, int mq2Adc, bool mq2Alert,
+                 bool b1, bool b2, bool b3, bool b4);
+void runSelfTest();
+
+// ============================================================
+// SETUP
+// ============================================================
+void setup() {
+    Serial.begin(115200);
+    delay(500);
+    Serial.println("\n[SYSTEM] Electrical Cabinet Monitor - PlatformIO C++");
+
+    // Cấu hình chân GPIO
+    pinMode(BTN1_PIN, INPUT_PULLUP);
+    pinMode(BTN2_PIN, INPUT_PULLUP);
+    pinMode(BTN3_PIN, INPUT_PULLUP);
+    pinMode(BTN4_PIN, INPUT_PULLUP);
+
+    pinMode(COI1_PIN, OUTPUT);
+    digitalWrite(COI1_PIN, LOW);
+    pinMode(COI2_PIN, OUTPUT);
+    digitalWrite(COI2_PIN, LOW);
+
+    pinMode(MQ2_DO, INPUT);
+
+    // Khởi động giao tiếp SPI & Reset cứng màn hình ST7735S (1.8" 128x160)
+    SPI.begin(18, 19, 23, TFT_CS);
+    pinMode(TFT_RST, OUTPUT);
+    digitalWrite(TFT_RST, LOW);
+    delay(30);
+    digitalWrite(TFT_RST, HIGH);
+    delay(100);
+
+    // Khởi động màn hình ST7735 (1.8" 128x160)
+    tft.initR(INITR_BLACKTAB); // Nếu màn hình có tai giật đỏ thì dùng INITR_REDTAB
+    tft.setRotation(1);        // Chiều ngang (160x128)
+    tft.fillScreen(ST77XX_BLUE); // Chớp màn hình xanh để nhận biết ngay màn hình đã lên
+    delay(300);
+    tft.fillScreen(ST77XX_BLACK);
+    tft.setTextWrap(false);
+
+    // Khởi động các cảm biến
+    dht.begin();
+    dsSensor.begin();
+    Serial.printf("[DS18B20] Tim thay %d cam bien tren bus 1-Wire\n", dsSensor.getDeviceCount());
+
+    // Chạy quy trình tự kiểm tra ban đầu (Self-Test)
+    runSelfTest();
+
+    // Vẽ layout giao diện chính
+    drawDashboardLayout();
+    updateControlStatus(false, false, false, false, false, false);
+}
+
+// ============================================================
+// LOOP
+// ============================================================
+void loop() {
+    uint32_t currentMillis = millis();
+
+    // 1. ĐỌC CẢM BIẾN ĐỊNH KỲ (MỖI 2 GIÂY)
+    if (currentMillis - lastSensorRead >= SENSOR_INTERVAL) {
+        lastSensorRead = currentMillis;
+
+        float dhtT = dht.readTemperature();
+        float dhtH = dht.readHumidity();
+
+        dsSensor.requestTemperatures();
+        float dsT  = dsSensor.getTempCByIndex(0);
+
+        int mq2Adc = analogRead(MQ2_AO);
+        bool mq2Alert = (digitalRead(MQ2_DO) == LOW);
+
+        // Hiển thị lên màn hình & in ra Serial
+        updateSensorReadings(dhtT, dhtH, dsT, mq2Adc, mq2Alert);
+        logToSerial(dhtT, dhtH, dsT, mq2Adc, mq2Alert,
+                    btnToggleState[0], btnToggleState[1],
+                    btnToggleState[2], btnToggleState[3]);
+
+        // Cảnh báo còi tự động khi nồng độ gas/khói vượt mức
+        if (mq2Adc > 1800 || mq2Alert) {
+            // beepBuzzer(COI1_PIN, 2, 100);
+            // beepBuzzer(COI2_PIN, 2, 100);
+        }
+    }
+
+    // 2. QUÉT NÚT NHẤN TỨC THỜI
+    bool b1Pressed = readButtonDebounced(BTN1_PIN);
+    bool b2Pressed = readButtonDebounced(BTN2_PIN);
+    bool b3Pressed = readButtonDebounced(BTN3_PIN);
+    bool b4Pressed = readButtonDebounced(BTN4_PIN);
+
+    bool c1Active = false;
+    bool c2Active = false;
+
+    if (b1Pressed) {
+        btnToggleState[0] = !btnToggleState[0];
+        Serial.println("[EVENT] BTN1 -> Kich hoat Coi 1 (Bip ngan)");
+        c1Active = true;
+        // beepBuzzer(COI1_PIN, 1, 150);
+    }
+    if (b2Pressed) {
+        btnToggleState[1] = !btnToggleState[1];
+        Serial.println("[EVENT] BTN2 -> Kich hoat Coi 2 (Bip ngan)");
+        c2Active = true;
+        // beepBuzzer(COI2_PIN, 1, 150);
+    }
+    if (b3Pressed) {
+        btnToggleState[2] = !btnToggleState[2];
+        Serial.println("[EVENT] BTN3 -> Kich hoat Coi 1 (Bip dai)");
+        c1Active = true;
+        // beepBuzzer(COI1_PIN, 1, 600);
+    }
+    if (b4Pressed) {
+        btnToggleState[3] = !btnToggleState[3];
+        Serial.println("[EVENT] BTN4 -> Kich hoat ca 2 Coi");
+        c1Active = c2Active = true;
+        // beepBuzzer(COI1_PIN, 2, 150);
+        // beepBuzzer(COI2_PIN, 2, 150);
+    }
+
+    // Cập nhật trạng thái hiển thị của nút và còi nếu có tác động
+    if (b1Pressed || b2Pressed || b3Pressed || b4Pressed) {
+        updateControlStatus(btnToggleState[0], btnToggleState[1],
+                            btnToggleState[2], btnToggleState[3],
+                            c1Active, c2Active);
+        delay(300);
+        updateControlStatus(btnToggleState[0], btnToggleState[1],
+                            btnToggleState[2], btnToggleState[3],
+                            false, false);
+    }
+}
+
+// ============================================================
+// HÀM ĐIỀU KHIỂN CÒI BUZZER
+// ============================================================
+void beepBuzzer(uint8_t pin, int times, int durationMs) {
+    // Tạm thời vô hiệu hóa còi (Silent mode) ở nơi đông người
+    /*
+    for (int i = 0; i < times; ++i) {
+        digitalWrite(pin, HIGH);
+        delay(durationMs);
+        digitalWrite(pin, LOW);
+        if (i < times - 1) {
+            delay(80);
+        }
+    }
+    */
+    (void)pin; (void)times; (void)durationMs;
+}
+
+// ============================================================
+// HÀM ĐỌC NÚT NHẤN (CHỐNG RUNG & CHỜ NHẢ NÚT)
+// ============================================================
+bool readButtonDebounced(uint8_t pin) {
+    if (digitalRead(pin) == LOW) {
+        delay(40); // Chống dội phím
+        if (digitalRead(pin) == LOW) {
+            while (digitalRead(pin) == LOW); // Chờ nhả nút hoàn toàn
+            delay(20);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================
+// VẼ GIAO DIỆN KHUNG CHÍNH (DASHBOARD)
+// ============================================================
+void drawDashboardLayout() {
+    tft.fillScreen(ST77XX_BLACK);
+
+    // Header bar
+    tft.fillRect(0, 0, tft.width(), 14, 0x0012); // Nền xanh đậm
+    tft.setTextSize(1);
+    tft.setTextColor(ST77XX_CYAN);
+    tft.setCursor(6, 3);
+    tft.print("CABINET MONITOR (PIO)");
+
+    // Đường phân cách
+    tft.drawFastHLine(0, 15, tft.width(), ST77XX_WHITE);
+    tft.drawFastHLine(0, 86, tft.width(), 0x528A);
+
+    // Nhãn cảm biến cố định
+    tft.setTextColor(0x7BEF);
+    tft.setCursor(2, 19);  tft.print("DHT22  T:");
+    tft.setCursor(2, 31);  tft.print("       H:");
+    tft.setCursor(2, 43);  tft.print("DS18B20 :");
+    tft.setCursor(2, 55);  tft.print("MQ2  ADC:");
+    tft.setCursor(2, 67);  tft.print("MQ2  ALT:");
+    tft.setCursor(2, 78);  tft.print("STATUS  :");
+
+    // Nhãn nút nhấn & còi cố định
+    tft.setCursor(2, 90);  tft.print("BTN: 1    2    3    4");
+    tft.setCursor(2, 107); tft.print("COI: 1         2");
+}
+
+// ============================================================
+// CẬP NHẬT DỮ LIỆU ĐỌC ĐƯỢC TỪ CẢM BIẾN
+// ============================================================
+void updateSensorReadings(float dhtT, float dhtH, float dsT, int mq2Adc, bool mq2Alert) {
+    // Xóa vùng giá trị (giữ nguyên nhãn tĩnh)
+    tft.fillRect(72, 18, 88, 68, ST77XX_BLACK);
+    tft.setTextSize(1);
+
+    // Nhiệt độ DHT22
+    tft.setCursor(72, 19);
+    if (!isnan(dhtT)) {
+        tft.setTextColor(ST77XX_GREEN);
+        tft.printf("%.1f C", dhtT);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("ERR");
+    }
+
+    // Độ ẩm DHT22
+    tft.setCursor(72, 31);
+    if (!isnan(dhtH)) {
+        tft.setTextColor(ST77XX_CYAN);
+        tft.printf("%.1f %%", dhtH);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("ERR");
+    }
+
+    // Nhiệt độ DS18B20
+    tft.setCursor(72, 43);
+    if (dsT != DEVICE_DISCONNECTED_C) {
+        tft.setTextColor(ST77XX_YELLOW);
+        tft.printf("%.2f C", dsT);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("DISCON");
+    }
+
+    // Khí Gas MQ-2 ADC
+    tft.setCursor(72, 55);
+    tft.setTextColor(mq2Adc > 1500 ? ST77XX_RED : ST77XX_WHITE);
+    tft.printf("%4d", mq2Adc);
+
+    // Trạng thái Digital MQ-2
+    tft.setCursor(72, 67);
+    if (mq2Alert) {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("!! KHÍ GAS !!");
+    } else {
+        tft.setTextColor(ST77XX_GREEN);
+        tft.print("BINH THUONG");
+    }
+
+    // Trạng thái tổng quát
+    bool hasAlarm = isnan(dhtT) || isnan(dhtH) ||
+                    (dsT == DEVICE_DISCONNECTED_C) ||
+                    (mq2Adc > 1800) || mq2Alert;
+
+    tft.setCursor(72, 78);
+    if (hasAlarm) {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("CANH BAO!");
+    } else {
+        tft.setTextColor(ST77XX_GREEN);
+        tft.print("HOAT DONG TOT");
+    }
+}
+
+// ============================================================
+// CẬP NHẬT TRẠNG THÁI NÚT NHẤN & CÒI
+// ============================================================
+void updateControlStatus(bool b1, bool b2, bool b3, bool b4, bool c1, bool c2) {
+    constexpr uint16_t COLOR_ON  = ST77XX_YELLOW;
+    constexpr uint16_t COLOR_OFF = 0x528A; // Xám
+
+    tft.setTextSize(1);
+
+    // BTN 1
+    tft.fillRoundRect(28, 89, 22, 11, 2, b1 ? COLOR_ON : COLOR_OFF);
+    tft.setTextColor(ST77XX_BLACK);
+    tft.setCursor(31, 91); tft.print(b1 ? "ON" : "--");
+
+    // BTN 2
+    tft.fillRoundRect(56, 89, 22, 11, 2, b2 ? COLOR_ON : COLOR_OFF);
+    tft.setCursor(59, 91); tft.print(b2 ? "ON" : "--");
+
+    // BTN 3
+    tft.fillRoundRect(84, 89, 22, 11, 2, b3 ? COLOR_ON : COLOR_OFF);
+    tft.setCursor(87, 91); tft.print(b3 ? "ON" : "--");
+
+    // BTN 4
+    tft.fillRoundRect(112, 89, 22, 11, 2, b4 ? COLOR_ON : COLOR_OFF);
+    tft.setCursor(115, 91); tft.print(b4 ? "ON" : "--");
+
+    // COI 1
+    tft.fillRoundRect(28, 105, 40, 11, 2, c1 ? ST77XX_RED : COLOR_OFF);
+    tft.setTextColor(ST77XX_WHITE);
+    tft.setCursor(33, 107); tft.print(c1 ? "BEEP!" : " OFF ");
+
+    // COI 2
+    tft.fillRoundRect(90, 105, 40, 11, 2, c2 ? ST77XX_RED : COLOR_OFF);
+    tft.setCursor(95, 107); tft.print(c2 ? "BEEP!" : " OFF ");
+}
+
+// ============================================================
+// IN LOG DỮ LIỆU ĐẦY ĐỦ RA SERIAL MONITOR
+// ============================================================
+void logToSerial(float dhtT, float dhtH, float dsT, int mq2Adc, bool mq2Alert,
+                 bool b1, bool b2, bool b3, bool b4) {
+    Serial.println("===========================================");
+    Serial.printf("[DHT22]   Nhiet do: %.1f C | Do am: %.1f %%\n", dhtT, dhtH);
+    if (dsT != DEVICE_DISCONNECTED_C) {
+        Serial.printf("[DS18B20] Nhiet do: %.2f C\n", dsT);
+    } else {
+        Serial.println("[DS18B20] Khong ket noi!");
+    }
+    Serial.printf("[MQ-2]    ADC: %d | Canh bao: %s\n", mq2Adc, mq2Alert ? "CO GAS" : "AN TOAN");
+    Serial.printf("[BUTTONS] B1: %s | B2: %s | B3: %s | B4: %s\n",
+                  b1 ? "ON " : "OFF", b2 ? "ON " : "OFF",
+                  b3 ? "ON " : "OFF", b4 ? "ON " : "OFF");
+    Serial.println("===========================================");
+}
+
+// ============================================================
+// QUY TRÌNH TỰ KIỂM TRA PHẦN CỨNG LÚC KHỞI ĐỘNG (SELF-TEST)
+// ============================================================
+void runSelfTest() {
+    Serial.println("\n========== STARTUP HARDWARE SELF-TEST ==========");
+    tft.fillScreen(ST77XX_BLACK);
+    tft.setTextSize(1);
+    tft.setTextColor(ST77XX_CYAN);
+    tft.setCursor(2, 2);
+    tft.print("[HARDWARE SELF-TEST]");
+
+    auto printResultLine = [](uint8_t y, const char* name, bool ok) {
+        tft.setCursor(2, y);
+        tft.setTextColor(ST77XX_WHITE);
+        tft.print(name);
+        tft.setCursor(110, y);
+        if (ok) {
+            tft.setTextColor(ST77XX_GREEN);
+            tft.print("OK");
+        } else {
+            tft.setTextColor(ST77XX_RED);
+            tft.print("ERR");
+        }
+        delay(200);
+    };
+
+    // 1. Màn hình ST7735S
+    printResultLine(14, "ST7735S TFT", true);
+    Serial.println("[CHECK] Man hinh ST7735S: OK");
+
+    // 2. DHT22
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    bool dhtOk = !isnan(t) && !isnan(h);
+    printResultLine(26, "DHT22 Sensor", dhtOk);
+    Serial.printf("[CHECK] DHT22: %s\n", dhtOk ? "OK" : "FAILED");
+
+    // 3. DS18B20
+    dsSensor.requestTemperatures();
+    float d = dsSensor.getTempCByIndex(0);
+    bool dsOk = (d != DEVICE_DISCONNECTED_C);
+    printResultLine(38, "DS18B20 1-Wire", dsOk);
+    Serial.printf("[CHECK] DS18B20: %s\n", dsOk ? "OK" : "FAILED");
+
+    // 4. MQ-2
+    int adc = analogRead(MQ2_AO);
+    bool mqOk = (adc > 0);
+    printResultLine(50, "MQ-2 Gas Sensor", mqOk);
+    Serial.printf("[CHECK] MQ-2 ADC=%d: %s\n", adc, mqOk ? "OK" : "FAILED");
+
+    // 5. Test Còi 1
+    tft.setCursor(2, 62); tft.setTextColor(ST77XX_WHITE); tft.print("Buzzer 1 (IO12)");
+    // beepBuzzer(COI1_PIN, 2, 80);
+    tft.setCursor(110, 62); tft.setTextColor(ST77XX_GREEN); tft.print("OK");
+    Serial.println("[CHECK] Buzzer 1 (GPIO 12): OK (Muted)");
+
+    // 6. Test Còi 2
+    tft.setCursor(2, 74); tft.setTextColor(ST77XX_WHITE); tft.print("Buzzer 2 (IO32)");
+    // beepBuzzer(COI2_PIN, 2, 80);
+    tft.setCursor(110, 74); tft.setTextColor(ST77XX_GREEN); tft.print("OK");
+    Serial.println("[CHECK] Buzzer 2 (GPIO 32): OK (Muted)");
+
+    // 7. Tổng kết
+    tft.drawFastHLine(0, 92, tft.width(), ST77XX_WHITE);
+    tft.setCursor(4, 98);
+    if (dhtOk && dsOk && mqOk) {
+        tft.setTextColor(ST77XX_GREEN);
+        tft.print(">>> HE THONG SAN SANG! <<<");
+        // beepBuzzer(COI1_PIN, 1, 200);
+        // delay(100);
+        // beepBuzzer(COI2_PIN, 1, 200);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print(">> PHAT HIEN LOI PHAN CUNG <<");
+        // beepBuzzer(COI1_PIN, 4, 80);
+    }
+
+    delay(2000);
+}

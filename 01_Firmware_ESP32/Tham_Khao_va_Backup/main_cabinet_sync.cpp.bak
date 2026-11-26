@@ -1,0 +1,538 @@
+/**
+ * =========================================================================
+ *   DỰ ÁN: GIÁM SÁT TỦ ĐIỆN HẠ THẾ THÔNG MINH (SMART CABINET MONITOR)
+ *   ESP32 DevKit V1 + TFT ST7735S 1.8" (160x128) + GIẢ LẬP ĐỒNG BỘ 1:1 PC
+ * =========================================================================
+ *   ÁNH XẠ NÚT NHẤN THỰC TẾ:
+ *     - BTN 1 (MENU)   : GPIO 14 (Chân BT4 cũ)
+ *     - BTN 2 ( - )    : GPIO 27 (Chân BT3 cũ)
+ *     - BTN 3 ( + )    : GPIO 25 (Chân BT1 cũ)
+ *     - BTN 4 (SELECT) : GPIO 26 (Chân BT2 cũ)
+ * 
+ *   CẢM BIẾN & THÔNG SỐ:
+ *     - Nhiệt độ tủ & Độ ẩm tủ : DHT22 (GPIO 4)
+ *     - Nhiệt độ dây dẫn       : DS18B20 1-Wire (GPIO 15)
+ *     - Cảm biến Khí gas / Khói: MQ-2 (AO GPIO 34, DO GPIO 13)
+ *     - Còi cảnh báo           : Còi 1 (GPIO 12), Còi 2 (GPIO 32)
+ * =========================================================================
+ */
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <DHT.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+// =========================================================================
+// 1. ĐỊNH NGHĨA CHÂN NGOẠI VI
+// =========================================================================
+#define TFT_CS    5
+#define TFT_DC    16
+#define TFT_RST   17
+#define TFT_MOSI  23
+#define TFT_SCLK  18
+
+#define DHT_PIN   4
+#define DHT_TYPE  DHT22
+#define DS_PIN    15
+
+#define MQ2_AO    34
+#define MQ2_DO    13
+
+// 4 Nút nhấn thực tế
+#define BTN1_PIN  14  // MENU
+#define BTN2_PIN  27  // TRỪ ( - )
+#define BTN3_PIN  25  // CỘNG ( + )
+#define BTN4_PIN  26  // SELECT (CHỌN)
+
+// 2 Còi báo động
+#define COI1_PIN  12
+#define COI2_PIN  32
+
+// =========================================================================
+// 2. KHỞI TẠO ĐỐI TƯỢNG PHẦN CỨNG
+// =========================================================================
+Adafruit_ST7735   tft      = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
+DHT               dht(DHT_PIN, DHT_TYPE);
+OneWire           oneWire(DS_PIN);
+DallasTemperature dsSensor(&oneWire);
+
+// =========================================================================
+// 3. BIẾN TOÀN CỤC & THÔNG SỐ CÀI ĐẶT
+// =========================================================================
+constexpr uint32_t SENSOR_INTERVAL = 1500; // Đọc cảm biến mỗi 1.5 giây
+uint32_t lastSensorRead = 0;
+
+float g_tempCabinet = 0.0f; // Nhiệt độ tủ (DHT22)
+float g_humCabinet  = 0.0f; // Độ ẩm tủ (DHT22)
+float g_tempCable   = 0.0f; // Nhiệt độ dây dẫn (DS18B20)
+int   g_mq2Adc      = 0;    // Nồng độ Khí gas / Khói (MQ-2)
+bool  g_mq2Alert    = false;
+
+// Ngưỡng cảnh báo nhiệt độ dây dẫn cài đặt bằng nút + / -
+float g_thresholdCableTemp = 55.0f;
+int   g_thresholdGas       = 1800;
+
+// Quản lý trang: 0 = Dashboard chính, 1 = Cài đặt ngưỡng
+uint8_t currentMenuPage = 0;
+
+// =========================================================================
+// 4. NGUYÊN MẪU HÀM
+// =========================================================================
+void beepBuzzer(uint8_t pin, int times, int durationMs);
+bool readButtonDebounced(uint8_t pin);
+void drawDashboardUI();
+void drawSettingsUI();
+void updateLiveValues();
+void drawButtonBar(bool b1, bool b2, bool b3, bool b4);
+void checkSerialCommands();
+void sendTelemetryToSimulator();
+
+// Icon đồ họa
+void drawThermometerIcon(int x, int y, uint16_t color);
+void drawDropletIcon(int x, int y, uint16_t color);
+void drawCableIcon(int x, int y, uint16_t color);
+void drawGasIcon(int x, int y, uint16_t color);
+void drawBoltIcon(int x, int y, uint16_t color);
+
+// =========================================================================
+// 5. SETUP
+// =========================================================================
+void setup() {
+    Serial.begin(115200);
+    delay(400);
+    Serial.println("\n[SYSTEM] SMART ELECTRICAL CABINET MONITOR - ESP32 DEVKIT V1");
+    Serial.println("[SYSTEM] BTN1: MENU | BTN2: [-] | BTN3: [+] | BTN4: SELECT");
+    Serial.println("[SYSTEM] San sang ket noi Man hinh Gia lap PC 1:1");
+
+    // Khởi tạo chân nút nhấn với trở kéo PULLUP
+    pinMode(BTN1_PIN, INPUT_PULLUP);
+    pinMode(BTN2_PIN, INPUT_PULLUP);
+    pinMode(BTN3_PIN, INPUT_PULLUP);
+    pinMode(BTN4_PIN, INPUT_PULLUP);
+
+    pinMode(COI1_PIN, OUTPUT);
+    digitalWrite(COI1_PIN, LOW);
+    pinMode(COI2_PIN, OUTPUT);
+    digitalWrite(COI2_PIN, LOW);
+
+    pinMode(MQ2_DO, INPUT);
+
+    // Khởi động SPI & Màn hình ST7735S 1.8"
+    SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
+    pinMode(TFT_RST, OUTPUT);
+    digitalWrite(TFT_RST, LOW);
+    delay(30);
+    digitalWrite(TFT_RST, HIGH);
+    delay(80);
+
+    tft.initR(INITR_BLACKTAB);
+    tft.setRotation(1); // Ngang (160x128)
+    tft.fillScreen(ST77XX_BLACK);
+    tft.setTextWrap(false);
+
+    // Khởi động cảm biến
+    dht.begin();
+    dsSensor.begin();
+
+    // Vẽ giao diện Dashboard ban đầu
+    drawDashboardUI();
+    drawButtonBar(false, false, false, false);
+    sendTelemetryToSimulator();
+}
+
+// =========================================================================
+// 6. LOOP CHÍNH
+// =========================================================================
+void loop() {
+    uint32_t currentMillis = millis();
+
+    // 1. NHẬN LỆNH TỪ MÀN HÌNH GIẢ LẬP TRÊN PC
+    checkSerialCommands();
+
+    // 2. ĐỌC CẢM BIẾN ĐỊNH KỲ
+    if (currentMillis - lastSensorRead >= SENSOR_INTERVAL) {
+        lastSensorRead = currentMillis;
+
+        g_tempCabinet = dht.readTemperature();
+        g_humCabinet  = dht.readHumidity();
+
+        dsSensor.requestTemperatures();
+        g_tempCable = dsSensor.getTempCByIndex(0);
+
+        g_mq2Adc = analogRead(MQ2_AO);
+        g_mq2Alert = (digitalRead(MQ2_DO) == LOW) || (g_mq2Adc > g_thresholdGas);
+
+        // Cập nhật số liệu trên màn hình thật nếu đang ở Dashboard
+        if (currentMenuPage == 0) {
+            updateLiveValues();
+        }
+
+        // Gửi gói tin đồng bộ sang Giả lập PC
+        sendTelemetryToSimulator();
+
+        // Cảnh báo còi nếu quá nhiệt dây dẫn hoặc có khí Gas
+        if (g_tempCable > g_thresholdCableTemp || g_mq2Alert) {
+            beepBuzzer(COI1_PIN, 2, 70);
+        }
+    }
+
+    // 3. QUÉT 4 NÚT NHẤN VẬT LÝ THỰC TẾ
+    bool b1 = readButtonDebounced(BTN1_PIN); // MENU
+    bool b2 = readButtonDebounced(BTN2_PIN); // -
+    bool b3 = readButtonDebounced(BTN3_PIN); // +
+    bool b4 = readButtonDebounced(BTN4_PIN); // SELECT
+
+    // NÚT 1: MENU (Chuyển đổi giữa Dashboard và Cài đặt)
+    if (b1) {
+        currentMenuPage = (currentMenuPage == 0) ? 1 : 0;
+        Serial.printf("[EVENT] BTN 1 (MENU) -> Trang %d\n", currentMenuPage);
+        beepBuzzer(COI1_PIN, 1, 80);
+
+        if (currentMenuPage == 0) drawDashboardUI();
+        else drawSettingsUI();
+
+        drawButtonBar(true, false, false, false);
+        sendTelemetryToSimulator();
+        delay(150);
+        drawButtonBar(false, false, false, false);
+    }
+
+    // NÚT 2: TRỪ ( - )
+    if (b2) {
+        Serial.println("[EVENT] BTN 2 (TRU -)");
+        beepBuzzer(COI2_PIN, 1, 80);
+
+        if (currentMenuPage == 1) {
+            g_thresholdCableTemp -= 2.0f;
+            if (g_thresholdCableTemp < 35.0f) g_thresholdCableTemp = 35.0f;
+            drawSettingsUI();
+        }
+
+        drawButtonBar(false, true, false, false);
+        sendTelemetryToSimulator();
+        delay(150);
+        drawButtonBar(false, false, false, false);
+    }
+
+    // NÚT 3: CỘNG ( + )
+    if (b3) {
+        Serial.println("[EVENT] BTN 3 (CONG +)");
+        beepBuzzer(COI1_PIN, 1, 80);
+
+        if (currentMenuPage == 1) {
+            g_thresholdCableTemp += 2.0f;
+            if (g_thresholdCableTemp > 90.0f) g_thresholdCableTemp = 90.0f;
+            drawSettingsUI();
+        }
+
+        drawButtonBar(false, false, true, false);
+        sendTelemetryToSimulator();
+        delay(150);
+        drawButtonBar(false, false, false, false);
+    }
+
+    // NÚT 4: SELECT (Quay về Dashboard chính)
+    if (b4) {
+        Serial.println("[EVENT] BTN 4 (SELECT)");
+        beepBuzzer(COI1_PIN, 1, 100);
+        beepBuzzer(COI2_PIN, 1, 100);
+
+        if (currentMenuPage != 0) {
+            currentMenuPage = 0;
+            drawDashboardUI();
+        }
+
+        drawButtonBar(false, false, false, true);
+        sendTelemetryToSimulator();
+        delay(150);
+        drawButtonBar(false, false, false, false);
+    }
+}
+
+// =========================================================================
+// 7. GỬI DỮ LIỆU ĐỒNG BỘ CHO GIẢ LẬP PC (TELEMETRY)
+// =========================================================================
+void sendTelemetryToSimulator() {
+    Serial.printf("[SIM:DATA:%.1f:%.1f:%.2f:%d:%d:%d:%.1f]\n",
+                  isnan(g_tempCabinet) ? -999.0f : g_tempCabinet,
+                  isnan(g_humCabinet) ? -999.0f : g_humCabinet,
+                  (g_tempCable == DEVICE_DISCONNECTED_C) ? -999.0f : g_tempCable,
+                  g_mq2Adc,
+                  g_mq2Alert ? 1 : 0,
+                  currentMenuPage,
+                  g_thresholdCableTemp);
+}
+
+// =========================================================================
+// 8. NHẬN LỆNH ĐIỀU KHIỂN TỪ GIẢ LẬP TRÊN PC
+// =========================================================================
+void checkSerialCommands() {
+    if (Serial.available()) {
+        String cmd = Serial.readStringUntil('\n');
+        cmd.trim();
+
+        if (cmd == "CMD:BTN1") {
+            currentMenuPage = (currentMenuPage == 0) ? 1 : 0;
+            if (currentMenuPage == 0) drawDashboardUI();
+            else drawSettingsUI();
+            beepBuzzer(COI1_PIN, 1, 80);
+            sendTelemetryToSimulator();
+        } else if (cmd == "CMD:BTN2") {
+            if (currentMenuPage == 1) {
+                g_thresholdCableTemp -= 2.0f;
+                if (g_thresholdCableTemp < 35.0f) g_thresholdCableTemp = 35.0f;
+                drawSettingsUI();
+            }
+            beepBuzzer(COI2_PIN, 1, 80);
+            sendTelemetryToSimulator();
+        } else if (cmd == "CMD:BTN3") {
+            if (currentMenuPage == 1) {
+                g_thresholdCableTemp += 2.0f;
+                if (g_thresholdCableTemp > 90.0f) g_thresholdCableTemp = 90.0f;
+                drawSettingsUI();
+            }
+            beepBuzzer(COI1_PIN, 1, 80);
+            sendTelemetryToSimulator();
+        } else if (cmd == "CMD:BTN4") {
+            if (currentMenuPage != 0) {
+                currentMenuPage = 0;
+                drawDashboardUI();
+            }
+            beepBuzzer(COI1_PIN, 1, 100);
+            beepBuzzer(COI2_PIN, 1, 100);
+            sendTelemetryToSimulator();
+        }
+    }
+}
+
+// =========================================================================
+// 9. GIAO DIỆN CHÍNH (DASHBOARD - TRANG 0)
+// =========================================================================
+void drawDashboardUI() {
+    tft.fillScreen(ST77XX_BLACK);
+
+    // 1. THANH HEADER
+    tft.fillRect(0, 0, 160, 15, 0x0014); // Nền xanh navy đậm
+    tft.drawFastHLine(0, 15, 160, 0x00E5);
+
+    // Icon tia sét ⚡
+    drawBoltIcon(4, 2, ST77XX_YELLOW);
+    tft.setTextSize(1);
+    tft.setTextColor(ST77XX_WHITE);
+    tft.setCursor(16, 4);
+    tft.print("GIAM SAT TU DIEN");
+
+    // Đèn trạng thái tròn
+    bool hasAlarm = (g_mq2Alert || g_tempCable > g_thresholdCableTemp);
+    tft.fillCircle(150, 7, 3, hasAlarm ? ST77XX_RED : ST77XX_GREEN);
+
+    // 2. KHỐI 1: NHIỆT ĐỘ TỦ & ĐỘ ẨM TỦ (DHT22)
+    tft.drawRoundRect(2, 18, 156, 26, 3, 0x2187);
+    drawThermometerIcon(6, 21, ST77XX_CYAN);
+    tft.setCursor(16, 22);
+    tft.setTextColor(0xA514);
+    tft.print("NHIET TU : ");
+
+    drawDropletIcon(6, 32, 0x05FF);
+    tft.setCursor(16, 33);
+    tft.setTextColor(0xA514);
+    tft.print("DO AM TU : ");
+
+    // 3. KHỐI 2: NHIỆT ĐỘ DÂY DẪN (DS18B20)
+    tft.drawRoundRect(2, 47, 156, 24, 3, 0x2187);
+    drawCableIcon(5, 52, ST77XX_ORANGE);
+    tft.setCursor(16, 52);
+    tft.setTextColor(0xFD20);
+    tft.print("NHIET DAY: ");
+
+    // 4. KHỐI 3: KHÍ GAS / KHÓI (MQ-2)
+    tft.drawRoundRect(2, 74, 156, 24, 3, 0x2187);
+    drawGasIcon(6, 78, ST77XX_YELLOW);
+    tft.setCursor(16, 78);
+    tft.setTextColor(0xFFE0);
+    tft.print("KHI GAS  : ");
+
+    // Cập nhật giá trị
+    updateLiveValues();
+}
+
+// Cập nhật giá trị động lên Dashboard
+void updateLiveValues() {
+    tft.setTextSize(1);
+
+    // Nhiệt độ tủ
+    tft.fillRect(78, 22, 76, 9, ST77XX_BLACK);
+    tft.setCursor(78, 22);
+    if (!isnan(g_tempCabinet)) {
+        tft.setTextColor(ST77XX_GREEN);
+        tft.printf("%.1f C", g_tempCabinet);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("ERR");
+    }
+
+    // Độ ẩm tủ
+    tft.fillRect(78, 33, 76, 9, ST77XX_BLACK);
+    tft.setCursor(78, 33);
+    if (!isnan(g_humCabinet)) {
+        tft.setTextColor(0x07FF);
+        tft.printf("%.1f %%", g_humCabinet);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("ERR");
+    }
+
+    // Nhiệt độ dây dẫn
+    tft.fillRect(78, 52, 76, 9, ST77XX_BLACK);
+    tft.setCursor(78, 52);
+    if (g_tempCable != DEVICE_DISCONNECTED_C) {
+        bool hot = (g_tempCable > g_thresholdCableTemp);
+        tft.setTextColor(hot ? ST77XX_RED : ST77XX_YELLOW);
+        tft.printf("%.2f C", g_tempCable);
+    } else {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("DISCON");
+    }
+
+    // Khí gas MQ-2
+    tft.fillRect(78, 78, 76, 9, ST77XX_BLACK);
+    tft.setCursor(78, 78);
+    if (g_mq2Alert) {
+        tft.setTextColor(ST77XX_RED);
+        tft.print("! NGUY HIEM !");
+    } else {
+        tft.setTextColor(ST77XX_GREEN);
+        tft.printf("%4d OK", g_mq2Adc);
+    }
+
+    // Cập nhật lại đèn trạng thái ở Header
+    bool hasAlarm = (g_mq2Alert || g_tempCable > g_thresholdCableTemp);
+    tft.fillCircle(150, 7, 3, hasAlarm ? ST77XX_RED : ST77XX_GREEN);
+}
+
+// =========================================================================
+// 10. GIAO DIỆN CÀI ĐẶT NGƯỠNG (SETTINGS - TRANG 1)
+// =========================================================================
+void drawSettingsUI() {
+    tft.fillScreen(ST77XX_BLACK);
+
+    // Header
+    tft.fillRect(0, 0, 160, 15, 0x5100); // Cam đỏ đậm
+    tft.drawFastHLine(0, 15, 160, ST77XX_WHITE);
+    tft.setTextSize(1);
+    tft.setTextColor(ST77XX_WHITE);
+    tft.setCursor(8, 4);
+    tft.print("[CAI DAT NGUONG ALARM]");
+
+    // Hướng dẫn
+    tft.setTextColor(0xA514);
+    tft.setCursor(4, 22);
+    tft.print("Bam [ - ] hoac [ + ] de chinh:");
+
+    // Khung viền vàng nổi bật
+    tft.drawRoundRect(4, 38, 152, 38, 4, ST77XX_YELLOW);
+    tft.setCursor(10, 43);
+    tft.setTextColor(ST77XX_WHITE);
+    tft.print("NGUONG NHIET DAY DAN:");
+
+    tft.setTextSize(2);
+    tft.setCursor(45, 56);
+    tft.setTextColor(ST77XX_YELLOW);
+    tft.printf("%.1f C", g_thresholdCableTemp);
+
+    // Chú thích
+    tft.setTextSize(1);
+    tft.setTextColor(0x07E0);
+    tft.setCursor(4, 82);
+    tft.print("Neu day dan vuot nguong");
+    tft.setCursor(4, 91);
+    tft.print("-> Coi se reo canh bao!");
+
+    drawButtonBar(false, false, false, false);
+}
+
+// =========================================================================
+// 11. VẼ THANH 4 NÚT NHẤN DƯỚI CÙNG [MENU] [ - ] [ + ] [SEL]
+// =========================================================================
+void drawButtonBar(bool b1, bool b2, bool b3, bool b4) {
+    constexpr int Y_BAR = 104;
+    constexpr int H_BAR = 22;
+
+    tft.fillRect(0, 102, 160, 26, 0x10A2);
+    tft.drawFastHLine(0, 102, 160, 0x3186);
+
+    auto drawBtn = [](int x, int w, const char* label, bool active) {
+        uint16_t boxColor = active ? ST77XX_YELLOW : 0x2965;
+        uint16_t txtColor = active ? ST77XX_BLACK  : ST77XX_WHITE;
+        tft.fillRoundRect(x, Y_BAR, w, H_BAR, 3, boxColor);
+        tft.setTextColor(txtColor);
+        tft.setTextSize(1);
+        tft.setCursor(x + 5, Y_BAR + 7);
+        tft.print(label);
+    };
+
+    drawBtn(3,   36, "MENU", b1);
+    drawBtn(42,  36, " -  ", b2);
+    drawBtn(81,  36, " +  ", b3);
+    drawBtn(120, 37, "SEL ", b4);
+
+    // Gửi sang PC Simulator
+    Serial.printf("[SIM:CTRL:%d:%d:%d:%d]\n", b1 ? 1 : 0, b2 ? 1 : 0, b3 ? 1 : 0, b4 ? 1 : 0);
+}
+
+// =========================================================================
+// 12. CÁC HÀM VẼ ICON SỐNG ĐỘNG
+// =========================================================================
+void drawThermometerIcon(int x, int y, uint16_t color) {
+    tft.drawRect(x + 2, y, 3, 6, color);
+    tft.fillCircle(x + 3, y + 8, 3, color);
+}
+
+void drawDropletIcon(int x, int y, uint16_t color) {
+    tft.fillTriangle(x + 3, y, x, y + 5, x + 6, y + 5, color);
+    tft.fillCircle(x + 3, y + 6, 3, color);
+}
+
+void drawCableIcon(int x, int y, uint16_t color) {
+    tft.fillRect(x, y + 2, 7, 5, color);
+    tft.drawFastHLine(x, y + 4, 7, ST77XX_RED);
+}
+
+void drawGasIcon(int x, int y, uint16_t color) {
+    tft.fillCircle(x + 2, y + 5, 2, color);
+    tft.fillCircle(x + 6, y + 5, 2, color);
+    tft.fillTriangle(x + 4, y, x + 1, y + 6, x + 7, y + 6, color);
+}
+
+void drawBoltIcon(int x, int y, uint16_t color) {
+    tft.drawLine(x + 3, y, x, y + 5, color);
+    tft.drawLine(x, y + 5, x + 4, y + 5, color);
+    tft.drawLine(x + 4, y + 5, x + 1, y + 10, color);
+}
+
+// =========================================================================
+// 13. TIỆN ÍCH CÒI & ĐỌC NÚT
+// =========================================================================
+void beepBuzzer(uint8_t pin, int times, int durationMs) {
+    for (int i = 0; i < times; ++i) {
+        digitalWrite(pin, HIGH);
+        delay(durationMs);
+        digitalWrite(pin, LOW);
+        if (i < times - 1) delay(60);
+    }
+}
+
+bool readButtonDebounced(uint8_t pin) {
+    if (digitalRead(pin) == LOW) {
+        delay(35);
+        if (digitalRead(pin) == LOW) {
+            while (digitalRead(pin) == LOW);
+            delay(15);
+            return true;
+        }
+    }
+    return false;
+}
